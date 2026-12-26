@@ -10,6 +10,7 @@
   <ItemGroup>
     <ClInclude Include="MixSets.h" />
     <ClInclude Include="ReadIni.h" />
+    <ClInclude Include="N2PD_API.h" />
     <ClInclude Include="IniReader\ini_parser.hpp">
       <Filter>IniReader</Filter>
     </ClInclude>

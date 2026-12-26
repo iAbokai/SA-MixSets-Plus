@@ -1727,6 +1727,8 @@ void MixSets::ReadIni()
 				const bool hasSkipHidden = ReadIniBool(ini, &lg, "Densities", "VehFadeSkipHidden");
 				// VehSpawnFade: (0|1) make vehicles inside the high-detail range (VehLodDist) fade too. The game only fades the low-detail model, so with a
 				// VehLodDist above the distance where traffic spawns, cars appear instantly instead of fading in. Also enabled by the other VehFade* keys.
+				// A fading vehicle is drawn as one solid surface that fades (nothing inside shows through), with its occupants and its shadow, and one that is
+				// completely faded out is taken out of the render lists. With New 2 Player Deluxe in split screen, both cameras are taken into account.
 				const bool hasSpawnFade = ReadIniBool(ini, &lg, "Densities", "VehSpawnFade");
 				if (hasFadeTime || hasFadeDist || hasSkipNear || hasSkipHidden) {
 					G_VehFadeTime = hasFadeTime ? fadeTime : 0.53f;

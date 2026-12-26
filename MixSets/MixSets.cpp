@@ -28,15 +28,33 @@
 #include <ctime>
 #include <sstream>
 #include <vector>
+#include <unordered_set>
+#include <cstring>
 
 // Other
 #include "..\injector\assembly.hpp"
 #include "IniReader/IniReader.h"
 #include "TestCheat.h"
+#include "N2PD_API.h"
 
 using namespace plugin;
 using namespace injector;
 using namespace std;
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+
+// New 2 Player Deluxe (N2PD.asi). In split screen the second player has a camera of his own and the game is drawn once per screen.
+// The functions are looked up when a game starts (N2PD.asi can be loaded after this plugin), any of them can be null.
+static N2PD_Api G_N2PD;
+
+// Player 2's camera (read only), or null: no N2PD, a shared screen, turn mode or no second player.
+static const CCamera* GetPlayer2Camera()
+{
+	return G_N2PD.N2PD_GetPlayer2Camera ? static_cast<const CCamera*>(G_N2PD.N2PD_GetPlayer2Camera()) : nullptr;
+}
+
+// Vehicles that VehicleUpdateClumpAlpha_Smooth took out of the render lists because they are completely faded out (see VehFade_UpdateCulling)
+static std::unordered_set<CVehicle*> G_VehFadeHidden;
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -154,6 +172,8 @@ MixSets::MixSets()
 	{
 		bProcessOnceOnScripts = true;
 		bProcessOnceAfterIntro = true;
+		G_N2PD.Load();
+		G_VehFadeHidden.clear(); // a new game or a loaded one: the vehicles are new
 	};
 
 
@@ -292,7 +312,14 @@ MixSets::MixSets()
 			{
 				if (CGame::currArea == 0 && G_NoWavesIfCamHeight >= 0.0f)
 				{
-					if (TheCamera.GetPosition().z > G_NoWavesIfCamHeight)
+					// the waves are one setting for the whole game: with two cameras (N2PD split screen) they go away only when both are high
+					float camHeight = TheCamera.GetPosition().z;
+					if (const CCamera* camera2 = GetPlayer2Camera())
+					{
+						const float camHeight2 = const_cast<CCamera*>(camera2)->GetPosition().z;
+						if (camHeight2 < camHeight) camHeight = camHeight2;
+					}
+					if (camHeight > G_NoWavesIfCamHeight)
 					{
 						if (*(int*)(0x8D37D0) != 0)
 						{
@@ -552,6 +579,7 @@ MixSets::MixSets()
 
 				bReloading = true;
 
+				G_N2PD.Load();
 				MixSets::ReadIni_BeforeFirstFrame();
 				MixSets::ReadIni();
 				bProcessOnceAfterIntro = true;
@@ -875,63 +903,201 @@ bool MixSets::IncreaseMemoryValueIfValid_Byte(uintptr_t address, int32_t value, 
 // ---- Vehicle fade inside the high-detail range ------------------------------------------------------------------------------------
 // The game applies a vehicle's clump alpha (the fade-in when traffic spawns, the fade-out when it despawns) in only one place:
 // RenderVehicleReallyLowDetailCB, the callback of the low-detail "_vlo" model used beyond VehLodDist. The callbacks of the high-detail
-// model (RenderVehicleHiDetailCB 0x733240, RenderVehicleHiDetailAlphaCB 0x733F80 and RenderWheelAtomicCB 0x7323C0) ignore the alpha.
-// Vanilla traffic always spawns beyond the low-detail distance (>= 120 m on screen, against 99 m for the default VehLodDist), so there the fade
-// always shows. Raising VehLodDist above the spawn distance makes new cars spawn inside the high-detail range, where nothing fades them: they just appear.
-// These replacements render a high-detail atomic with the clump alpha applied exactly like the low-detail callback does (single pass,
-// RenderAtomicWithAlpha), and render it normally when the alpha is 255, so fully visible vehicles are drawn as before.
-static uintptr_t G_VehFadeOrigRender[3]; // original call targets at the three call sites (normally RpAtomic default render, 0x7491C0)
-static uintptr_t G_VehFadeOrigListCB;    // original alpha-list callback (normally CVisibilityPlugins::RenderAtomic, 0x732B30)
+// model ignore it, so with a VehLodDist above the distance where traffic spawns, new cars just pop in.
+//
+// Fading the high-detail model needs more than an alpha value per part: drawn part by part with blending, the interior, the engine and
+// everything else inside the car show through the body, and turn solid all at once when the fade ends. So a fading vehicle is drawn in two
+// passes (the game draws vehicles late in the frame, sorted, so the world behind them is already on the screen):
+//  1. depth only: the vehicle with its driver and passengers is drawn with the colour writes off. What is left in the depth buffer is the
+//     surface nearest to the camera, whatever part it belongs to.
+//  2. colour: the same things are drawn again with the alpha of their materials scaled by the vehicle alpha. Only the nearest surface passes
+//     the depth test, so exactly one layer is blended onto the screen: it looks like the solid car, fading, with nothing inside showing.
+// The alpha is scaled on the materials of every atomic of the clump (body, doors, wheels, lights, anything), whichever callback draws them, and
+// put back right after. The windows and other see-through parts the game draws last (its alpha list) are drawn after the second pass, in the same state.
+// Only cars, bikes, quads and trailers (the vehicles whose alpha CVehicle::UpdateClumpAlpha drives) are drawn this way; everything else is untouched.
+static const int kVehFadeMaxMaterials = 512, kVehFadeMaxGeometries = 192;
+static RpMaterial* G_VehFadeMat[kVehFadeMaxMaterials];
+static uint8_t G_VehFadeMatAlpha[kVehFadeMaxMaterials];
+static int G_VehFadeMatCount;
+static RpGeometry* G_VehFadeGeo[kVehFadeMaxGeometries];
+static uint32_t G_VehFadeGeoFlags[kVehFadeMaxGeometries];
+static int G_VehFadeGeoCount;
 
-static inline int VehFade_GetAlpha(RpAtomic* atomic)
+// The alpha (0-254) of a vehicle that is drawn in two passes, or -1 for everything that is drawn the usual way
+static int VehFade_FadeAlpha(CEntity* entity)
 {
-	RpClump* clump = atomic->clump;
-	return clump ? CVisibilityPlugins::GetClumpAlpha(clump) : 255;
+	if (entity->m_nType != ENTITY_TYPE_VEHICLE) return -1;
+	CVehicle* veh = (CVehicle*)entity;
+	switch (veh->m_nVehicleClass)
+	{
+	case VEHICLE_AUTOMOBILE: case VEHICLE_MTRUCK: case VEHICLE_QUAD: case VEHICLE_BIKE: case VEHICLE_BMX: case VEHICLE_TRAILER:
+		break;
+	default:
+		return -1;
+	}
+	RpClump* clump = veh->m_pRwClump;
+	if (!clump) return -1;
+	const int alpha = CVisibilityPlugins::GetClumpAlpha(clump);
+	if (alpha >= 255) return -1;
+	return alpha < 0 ? 0 : alpha;
 }
 
-static inline void VehFade_RenderWithAlpha(RpAtomic* atomic, int alpha)
+static RpAtomic* VehFade_ScaleAtomicAlphaCB(RpAtomic* atomic, void* data)
 {
-	// Same as the low-detail callback: render without the extra (reflection) passes, then put the flag back the way it was
-	const bool hadFlag = (CVisibilityPlugins::GetAtomicId(atomic) & 0x2000) != 0;
-	if (!hadFlag) CVisibilityPlugins::SetAtomicFlag(atomic, (unsigned short)0x2000);
-	((void(__cdecl*)(RpAtomic*, int))0x732480)(atomic, alpha); // CVisibilityPlugins::RenderAtomicWithAlpha
-	if (!hadFlag) CVisibilityPlugins::ClearAtomicFlag(atomic, (unsigned short)0x2000);
-}
+	const int alpha = (int)(intptr_t)data;
+	RpGeometry* geometry = RpAtomicGetGeometry(atomic);
+	if (!geometry) return atomic;
+	for (int i = 0; i < G_VehFadeGeoCount; i++)
+		if (G_VehFadeGeo[i] == geometry) return atomic; // shared with an atomic that is already done (the cloned wheels, peds of the same model)
+	if (G_VehFadeGeoCount >= kVehFadeMaxGeometries) return atomic;
 
-template<int Site>
-static RpAtomic* __cdecl VehFade_RenderAtomic(RpAtomic* atomic)
-{
-	const int alpha = VehFade_GetAlpha(atomic);
-	if (alpha >= 255) return ((RpAtomic*(__cdecl*)(RpAtomic*))G_VehFadeOrigRender[Site])(atomic);
-	VehFade_RenderWithAlpha(atomic, alpha);
+	const uint32_t flags = (uint32_t)RpGeometryGetFlags(geometry);
+	G_VehFadeGeo[G_VehFadeGeoCount] = geometry;
+	G_VehFadeGeoFlags[G_VehFadeGeoCount] = flags;
+	G_VehFadeGeoCount++;
+	RpGeometrySetFlags(geometry, flags | rpGEOMETRYMODULATEMATERIALCOLOR); // same as the game's RenderAtomicWithAlpha: the material colour (alpha) is used
+
+	const int numMaterials = RpGeometryGetNumMaterials(geometry);
+	for (int i = 0; i < numMaterials; i++)
+	{
+		RpMaterial* material = RpGeometryGetMaterial(geometry, i);
+		if (!material) continue;
+		bool known = false;
+		for (int j = 0; j < G_VehFadeMatCount; j++)
+			if (G_VehFadeMat[j] == material) { known = true; break; }
+		if (known || G_VehFadeMatCount >= kVehFadeMaxMaterials) continue;
+		G_VehFadeMat[G_VehFadeMatCount] = material;
+		G_VehFadeMatAlpha[G_VehFadeMatCount] = material->color.alpha;
+		G_VehFadeMatCount++;
+		material->color.alpha = (uint8_t)((material->color.alpha * alpha + 127) / 255);
+	}
 	return atomic;
 }
 
-static void __cdecl VehFade_RenderListAtomic(void* obj, float dist)
+static void VehFade_ScaleClumpAlpha(RpClump* clump, int alpha)
 {
-	RpAtomic* atomic = (RpAtomic*)obj;
-	const int alpha = VehFade_GetAlpha(atomic);
-	if (alpha >= 255) { ((void(__cdecl*)(void*, float))G_VehFadeOrigListCB)(obj, dist); return; }
-	VehFade_RenderWithAlpha(atomic, alpha);
+	if (clump) RpClumpForAllAtomics(clump, VehFade_ScaleAtomicAlphaCB, (void*)(intptr_t)alpha);
 }
 
-static void VehFade_HookCall(uintptr_t address, int site, void* replacement)
+static void VehFade_RestoreAlpha()
 {
-	if (*(uint8_t*)address != 0xE8) return; // not the expected call (another mod changed it or different exe): leave it alone
-	G_VehFadeOrigRender[site] = address + 5 + *(int32_t*)(address + 1);
-	plugin::patch::RedirectCall(address, replacement);
+	for (int i = 0; i < G_VehFadeMatCount; i++) G_VehFadeMat[i]->color.alpha = G_VehFadeMatAlpha[i];
+	for (int i = 0; i < G_VehFadeGeoCount; i++) RpGeometrySetFlags(G_VehFadeGeo[i], G_VehFadeGeoFlags[i]);
+	G_VehFadeMatCount = 0;
+	G_VehFadeGeoCount = 0;
+}
+
+static inline void VehFade_SetColorWrite(unsigned int mask)
+{
+	// RwD3D9SetRenderState(D3DRS_COLORWRITEENABLE, mask): goes through the engine's render state cache, which flushes it before the next draw
+	((void(__cdecl*)(unsigned int, unsigned int))0x7FC2D0)(168u, mask);
+}
+
+// entity->Render(), the virtual call the game makes in RenderOneNonRoad (CEntity vtable + 0x48)
+static inline void VehFade_CallRender(CEntity* entity)
+{
+	typedef void(__thiscall* RenderFn)(CEntity*);
+	(*(RenderFn**)entity)[0x48 / 4](entity);
+}
+
+static void VehFade_DrawParts(CVehicle* veh)
+{
+	// The occupants are drawn the way the game draws them before the vehicle: back faces culled. SetupRender (already done) switched the culling off for the vehicle.
+	void* cullMode = nullptr;
+	RwRenderStateGet(rwRENDERSTATECULLMODE, &cullMode);
+	RwRenderStateSet(rwRENDERSTATECULLMODE, (void*)rwCULLMODECULLBACK);
+	veh->RenderDriverAndPassengers();
+	RwRenderStateSet(rwRENDERSTATECULLMODE, cullMode);
+	VehFade_CallRender(veh);
+}
+
+static void VehFade_RenderTwoPass(CVehicle* veh, int alpha)
+{
+	// CAutomobile::Render draws with an alpha test reference of 1, the other vehicles with the 100 the game uses for entities: with 100 the faint
+	// fragments of a fading vehicle would be cut away. Use 1 in both passes so they cut the same pixels.
+	void* alphaRef = nullptr;
+	RwRenderStateGet((RwRenderState)30, &alphaRef); // rwRENDERSTATEALPHATESTFUNCTIONREF
+	RwRenderStateSet((RwRenderState)30, (void*)1);
+
+	// 1: depth
+	VehFade_SetColorWrite(0);
+	VehFade_DrawParts(veh);
+	VehFade_SetColorWrite(0xF);
+	CVisibilityPlugins::InitAlphaAtomicList(); // forget the see-through parts that the depth pass queued, they are drawn after the colour pass
+
+	// 2: colour
+	VehFade_ScaleClumpAlpha(veh->m_pRwClump, alpha);
+	if (veh->m_pDriver) VehFade_ScaleClumpAlpha(veh->m_pDriver->m_pRwClump, alpha);
+	for (int i = 0; i < 8; i++)
+		if (veh->m_apPassengers[i]) VehFade_ScaleClumpAlpha(veh->m_apPassengers[i]->m_pRwClump, alpha);
+	VehFade_DrawParts(veh);
+
+	// the see-through parts (windows...): the game draws them right after the vehicle, with its "being rendered" flag set
+	uint32_t& entityFlags = *(uint32_t*)((uint8_t*)veh + 0x1C);
+	const bool hadFlag = (entityFlags & 0x2000) != 0;
+	entityFlags |= 0x2000;
+	CVisibilityPlugins::RenderAlphaAtomics();
+	if (!hadFlag) entityFlags &= ~0x2000u;
+	CVisibilityPlugins::InitAlphaAtomicList(); // done: the game's own RenderAlphaAtomics call that follows has nothing left to draw
+
+	VehFade_RestoreAlpha();
+	RwRenderStateSet((RwRenderState)30, alphaRef);
+}
+
+// Replaces the "entity->Render()" calls of CRenderer::RenderOneNonRoad
+static void __fastcall VehFade_RenderEntity(CEntity* entity)
+{
+	const int alpha = VehFade_FadeAlpha(entity);
+	if (alpha < 0) VehFade_CallRender(entity);
+	else if (alpha > 0) VehFade_RenderTwoPass((CVehicle*)entity, alpha);
+	// alpha 0: nothing to draw (VehicleUpdateClumpAlpha_Smooth also takes such a vehicle out of the render lists)
+}
+
+// Replaces the CVehicle::RenderDriverAndPassengers call of CRenderer::RenderOneNonRoad: a fading vehicle draws its occupants inside its two passes
+static void __fastcall VehFade_RenderOccupants(CVehicle* veh)
+{
+	if (VehFade_FadeAlpha(veh) < 0) veh->RenderDriverAndPassengers();
+}
+
+// Replaces the CShadows::StoreShadowForVehicle calls: the shadow under a fading vehicle fades with it
+static void __cdecl VehFade_StoreShadowForVehicle(CVehicle* veh, int type)
+{
+	const int alpha = VehFade_FadeAlpha(veh);
+	if (alpha < 0) { ((void(__cdecl*)(CVehicle*, int))0x70BDA0)(veh, type); return; }
+	unsigned short& strength = CTimeCycle::m_CurrentColours.m_nShadowStrength;
+	const unsigned short saved = strength;
+	strength = (unsigned short)(saved * alpha / 255);
+	((void(__cdecl*)(CVehicle*, int))0x70BDA0)(veh, type);
+	strength = saved;
 }
 
 void MixSets::InstallVehFadeHiDetail()
 {
-	VehFade_HookCall(0x733316, 0, (void*)&VehFade_RenderAtomic<0>); // RenderVehicleHiDetailCB: draw
-	VehFade_HookCall(0x73409C, 1, (void*)&VehFade_RenderAtomic<1>); // RenderVehicleHiDetailAlphaCB: draw when the alpha list is full
-	VehFade_HookCall(0x7323C6, 2, (void*)&VehFade_RenderAtomic<2>); // RenderWheelAtomicCB
+	// The hooks stay in the game for good. This also runs again when the ini is reloaded: nothing to redo then.
+	static bool installed = false;
+	if (installed) return;
 
-	// RenderVehicleHiDetailAlphaCB queues the atomic in the sorted alpha list with a callback that draws it later: "mov [esp+10h], offset RenderAtomic"
-	if (*(uint8_t*)0x73406A == 0xC7 && *(uint8_t*)0x73406B == 0x44 && *(uint8_t*)0x73406C == 0x24 && *(uint8_t*)0x73406D == 0x10) {
-		G_VehFadeOrigListCB = *(uint32_t*)0x73406E;
-		WriteMemory<uint32_t>(0x73406E, (uint32_t)(uintptr_t)&VehFade_RenderListAtomic, true);
+	// The code of CRenderer::RenderOneNonRoad this replaces, checked first so that nothing is touched in an exe that doesn't match.
+	static const uint8_t renderA[7] = { 0x8B, 0x06, 0x8B, 0xCE, 0xFF, 0x50, 0x48 }; // mov eax,[esi] / mov ecx,esi / call [eax+48h]
+	static const uint8_t renderB[7] = { 0x8B, 0x16, 0x8B, 0xCE, 0xFF, 0x52, 0x48 }; // mov edx,[esi] / mov ecx,esi / call [edx+48h]
+	if (memcmp((const void*)0x5532F3, renderA, 7) != 0 || memcmp((const void*)0x553301, renderB, 7) != 0) return;
+	if (*(uint8_t*)0x5532A2 != 0xE8 || (0x5532A2 + 5 + *(int32_t*)0x5532A3) != 0x6D3D60) return; // call CVehicle::RenderDriverAndPassengers
+	installed = true;
+
+	// "mov ecx,esi" stays, the virtual call becomes a call to our function (which takes the entity in ecx, like Render does)
+	static const uint8_t movEcxEsi[7] = { 0x8B, 0xCE, 0x90, 0x90, 0x90, 0x90, 0x90 };
+	patch::SetRaw(0x5532F3, (void*)movEcxEsi, 7);
+	patch::RedirectCall(0x5532F5, (void*)&VehFade_RenderEntity);
+	patch::SetRaw(0x553301, (void*)movEcxEsi, 7);
+	patch::RedirectCall(0x553303, (void*)&VehFade_RenderEntity);
+	patch::RedirectCall(0x5532A2, (void*)&VehFade_RenderOccupants);
+
+	// The shadow of the vehicle (called from the PreRender of each kind of vehicle)
+	static const uintptr_t shadowCalls[] = { 0x6ABCF5, 0x6BD667, 0x6C0B21, 0x6C58A0, 0x6CA73A };
+	for (uintptr_t address : shadowCalls)
+	{
+		if (*(uint8_t*)address == 0xE8 && (address + 5 + *(int32_t*)(address + 1)) == 0x70BDA0)
+			patch::RedirectCall(address, (void*)&VehFade_StoreShadowForVehicle);
 	}
 }
 
@@ -964,6 +1130,52 @@ static bool VehFade_IsHiddenFromView(CVehicle* veh, const CVector& camPos)
 	return true;
 }
 
+// True when the vehicle can't be seen from any camera. With New 2 Player Deluxe in split screen the second player has a camera of his own: it
+// is tested the way N2PD asks for, by making it TheCamera for the duration of the test (and giving it back right after).
+static bool VehFade_IsHiddenFromAllCameras(CVehicle* veh)
+{
+	if (!VehFade_IsHiddenFromView(veh, TheCamera.GetPosition())) return false;
+	if (G_N2PD.N2PD_SetCamera && GetPlayer2Camera() && G_N2PD.N2PD_SetCamera(1))
+	{
+		const CVector camPos = TheCamera.GetPosition(); // player 2's
+		const bool hidden = VehFade_IsHiddenFromView(veh, camPos);
+		G_N2PD.N2PD_SetCamera(0);
+		return hidden;
+	}
+	return true;
+}
+
+static inline float VehFade_DistanceTo(const CVector& a, const CVector& b)
+{
+	const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+	return sqrtf(dx * dx + dy * dy + dz * dz);
+}
+
+// A vehicle that has faded out completely is taken out of the render lists with CEntity::bIsVisible (the flag the script command SET_CAR_VISIBLE
+// changes): it is still there and simulated, but it is neither drawn nor PreRendered (no shadow, lights or effects). It is shown again as soon as
+// it starts to fade in. Only what is hidden here is shown again here, so a vehicle that a script made invisible stays invisible.
+// (G_VehFadeHidden, at the top of the file, holds them)
+static void VehFade_UpdateCulling(CVehicle* veh, int alpha)
+{
+	if (alpha <= 2)
+	{
+		if (veh->bIsVisible)
+		{
+			veh->bIsVisible = false;
+			G_VehFadeHidden.insert(veh);
+		}
+	}
+	else if (!G_VehFadeHidden.empty())
+	{
+		auto it = G_VehFadeHidden.find(veh);
+		if (it != G_VehFadeHidden.end())
+		{
+			veh->bIsVisible = true;
+			G_VehFadeHidden.erase(it);
+		}
+	}
+}
+
 // Replacement for CVehicle::UpdateClumpAlpha (0x6D2980), installed when [Densities] VehFadeTime, VehFadeDist, VehFadeSkipNear or VehFadeSkipHidden is set.
 // The original changes the clump alpha by a fixed +16 (fade in) or -8 (fade out) per *frame*. The spawn fade-in therefore lasts
 // 0.53 s at 30 FPS, 0.27 s at 60 FPS and 0.13 s at 120 FPS, so with a long draw distance (cars spawn inside the visible range) they
@@ -973,8 +1185,12 @@ static bool VehFade_IsHiddenFromView(CVehicle* veh, const CVector& camPos)
 //  - optionally (VehFadeDist > 0) caps the alpha near the distance where the game stops drawing vehicles
 //    (CVisibilityPlugins::ms_vehicleLod1Dist, a hard cut otherwise) so vehicles fade out/in over the last VehFadeDist metres;
 //  - optionally skips the fade-in where it can't be (or shouldn't be) noticed: closer than VehFadeSkipNear metres to the camera, or (VehFadeSkipHidden)
-//    while the vehicle is out of view or hidden behind buildings/objects, so it is already solid when it comes into view.
-// No state is kept besides the clump alpha itself: the alpha follows its target every frame and vehicles are processed every frame.
+//    while the vehicle is out of view or hidden behind buildings/objects, so it is already solid when it comes into view;
+//  - takes a vehicle that is completely faded out out of the render lists (VehFade_UpdateCulling), so it costs nothing until it fades in.
+// With New 2 Player Deluxe in split screen the distances are to the nearest of both cameras, and a vehicle counts as hidden only when it is hidden
+// from both: otherwise vehicles near player 2 and far from player 1 would fade out in front of player 2. The vehicles of both players are left alone.
+// The alpha follows its target every frame and vehicles are processed every frame: the only state kept besides the clump alpha is the set of
+// vehicles that were hidden.
 void __fastcall VehicleUpdateClumpAlpha_Smooth(CVehicle* _this, int)
 {
 	RpClump* clump = _this->m_pRwClump;
@@ -989,16 +1205,21 @@ void __fastcall VehicleUpdateClumpAlpha_Smooth(CVehicle* _this, int)
 	int stepOut = (int)(perSecond * 0.5f * dt + 0.5f);
 	if (stepOut < 1) stepOut = 1;
 
-	// Trains and the big fixed-wing planes are never distance culled by the game, and the vehicle the player is in is left alone.
+	// Trains and the big fixed-wing planes are never distance culled by the game, and the vehicles the players are in are left alone.
 	const bool distanceChecks = (MixSets::G_VehFadeDist > 0.0f || MixSets::G_VehFadeSkipNear > 0.0f || MixSets::G_VehFadeSkipHidden)
-		&& _this->m_nVehicleClass != VEHICLE_TRAIN && _this->m_nVehicleClass != VEHICLE_FPLANE && _this != FindPlayerVehicle(-1, false);
+		&& _this->m_nVehicleClass != VEHICLE_TRAIN && _this->m_nVehicleClass != VEHICLE_FPLANE
+		&& _this != FindPlayerVehicle(-1, false) && _this != FindPlayerVehicle(0, false) && _this != FindPlayerVehicle(1, false);
 	float dist = 0.0f;
 	if (distanceChecks)
 	{
+		// the nearest camera: what is far from player 1 can be right next to player 2
 		const CVector& vehPos = _this->GetPosition();
-		const CVector& camPos = TheCamera.GetPosition();
-		const float dx = vehPos.x - camPos.x, dy = vehPos.y - camPos.y, dz = vehPos.z - camPos.z;
-		dist = sqrtf(dx * dx + dy * dy + dz * dz);
+		dist = VehFade_DistanceTo(vehPos, TheCamera.GetPosition());
+		if (const CCamera* camera2 = GetPlayer2Camera())
+		{
+			const float dist2 = VehFade_DistanceTo(vehPos, const_cast<CCamera*>(camera2)->GetPosition());
+			if (dist2 < dist) dist = dist2;
+		}
 	}
 
 	// Distance fade band (VehFadeDist): alpha is capped between (cull - band) and cull, where cull is the distance the game stops drawing vehicles.
@@ -1033,7 +1254,7 @@ void __fastcall VehicleUpdateClumpAlpha_Smooth(CVehicle* _this, int)
 			if (MixSets::G_VehFadeSkipNear > 0.0f && dist < MixSets::G_VehFadeSkipNear)
 				alpha = 255;
 			else if (MixSets::G_VehFadeSkipHidden && (CTimer::m_FrameCounter + _this->m_nRandomSeed) % 3 == 0
-				&& VehFade_IsHiddenFromView(_this, TheCamera.GetPosition()))
+				&& VehFade_IsHiddenFromAllCameras(_this))
 				alpha = 255;
 		}
 	}
@@ -1049,6 +1270,7 @@ void __fastcall VehicleUpdateClumpAlpha_Smooth(CVehicle* _this, int)
 	}
 
 	CVisibilityPlugins::SetClumpAlpha(clump, alpha);
+	VehFade_UpdateCulling(_this, alpha);
 }
 
 // ---- Vehicle audio: sound pointers that no longer point at the sound they were made for ----
