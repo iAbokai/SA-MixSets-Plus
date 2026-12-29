@@ -1730,6 +1730,9 @@ void MixSets::ReadIni()
 				// A fading vehicle is drawn as one solid surface that fades (nothing inside shows through), with its occupants and its shadow, and one that is
 				// completely faded out is taken out of the render lists. With New 2 Player Deluxe in split screen, both cameras are taken into account.
 				const bool hasSpawnFade = ReadIniBool(ini, &lg, "Densities", "VehSpawnFade");
+				// VehFadeCarsOnly: (0|1) the fade inside the high-detail range (see above) covers cars, bikes, quads and trailers (a trailer follows the vehicle that
+				// tows it) and, by default, boats, helicopters and planes too. 1 leaves the last three the way the game draws them.
+				G_VehFadeCarsOnly = ReadIniBool(ini, &lg, "Densities", "VehFadeCarsOnly");
 				if (hasFadeTime || hasFadeDist || hasSkipNear || hasSkipHidden) {
 					G_VehFadeTime = hasFadeTime ? fadeTime : 0.53f;
 					G_VehFadeDist = hasFadeDist ? fadeDist : 0.0f;
