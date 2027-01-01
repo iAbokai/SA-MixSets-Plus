@@ -74,7 +74,9 @@ public:
 	static inline CVehicle* secPlayerVehicle;
 	static inline bool G_LogAudioStats;
 	static inline float G_VehFadeTime, G_VehFadeDist, G_VehFadeSkipNear;
-	static inline bool G_VehFadeSkipHidden, G_VehFadeCarsOnly;
+	static inline bool G_VehFadeSkipHidden, G_VehFadeCarsOnly, G_VehFadeHiDetail;
+	static inline float G_AirVehDrawDist; // 0 = the helicopters and planes use VehDrawDist
+	static inline bool G_FixMouseSensibility, G_FixMouseSensibilityPatched;
 	static inline bool G_FixStaleVehSounds;
 
 	////////////////////////////////////////////////
@@ -109,6 +111,7 @@ public:
 	static void LogAudioStats();
 	static void FixStaleVehicleSounds();
 	static void InstallVehFadeHiDetail();
+	static void InstallAirVehDrawDist();
 };
 
 void __fastcall PreRender_AddSingleWheelParticles_FixDouble(CVehicle* _this, int a, int wheelState, int a3, float a4, float a5, CColPoint* colPoint, CVector* from, int id, signed int wheelId, int skidMarkType, bool *_bloodState, char a12);

@@ -244,6 +244,11 @@ MixSets::MixSets()
 			if (G_LogAudioStats) LogAudioStats();
 			if (G_FixStaleVehSounds) FixStaleVehicleSounds(); // after LogAudioStats, so the log shows what was stale before it gets cleared
 
+			// FixMouseSensibility: the vertical sensitivity is derived from the horizontal one, which is the one the menu slider changes and the game
+			// saves. It used to be derived once, when the ini was read, so a change made in the menu only reached the horizontal axis (and the aiming
+			// cameras, which use the vertical value) after a restart.
+			if (G_FixMouseSensibility) CCamera::m_fMouseAccelVertical = CCamera::m_fMouseAccelHorzntal * (0.0015f / 0.0025f);
+
 			//////////////////////////////////////////////
 
 			CPed* playerPed = FindPlayerPed(-1); // focused
@@ -974,8 +979,33 @@ static uint32_t G_VehFadeGeoFlags[kVehFadeMaxGeometries];
 static int G_VehFadeGeoCount;
 
 // The alpha (0-254) of a vehicle that is drawn in two passes, or -1 for everything that is drawn the usual way
+// ---- Draw distance of helicopters and planes ([Densities] AirVehDrawDist) ----------------------------------------------------------------
+// VehDrawDist is the 150 in 2 * (GenerationDistMultiplier * 150)^2, the squared distance beyond which the game stops drawing vehicles
+// (CVisibilityPlugins::ms_vehicleLod1Dist, 0xC8803C, only read by VehicleVisibilityCB). The same value is ms_bigVehicleLod0Dist (0xC88038), the
+// distance up to which planes (and the rotors of helicopters) use their detailed model. AirVehDrawDist gives helicopters and planes a draw distance of
+// their own, in the same unit as VehDrawDist: VehicleVisibilityCB is replaced by a version that uses it for them, and while a helicopter or a plane is
+// drawn, ms_bigVehicleLod0Dist holds it too, so they stay detailed up to the distance where they are cut. Everything else keeps VehDrawDist.
+static float AirVehLod1Dist()
+{
+	const float distance = *(float*)0xB6F11C * MixSets::G_AirVehDrawDist; // TheCamera.m_fGenerationDistMultiplier
+	return 2.0f * distance * distance;
+}
+
+static bool VehFade_IsAirClass(eVehicleType type)
+{
+	return type == VEHICLE_HELI || type == VEHICLE_PLANE;
+}
+
+// The squared distance beyond which this vehicle is not drawn: what VehicleVisibilityCB uses for it (and where its distance fade ends)
+static float VehFade_CullDistSq(const CVehicle* veh)
+{
+	if (MixSets::G_AirVehDrawDist > 0.0f && VehFade_IsAirClass(veh->m_nVehicleClass)) return AirVehLod1Dist();
+	return CVisibilityPlugins::ms_vehicleLod1Dist;
+}
+
 static int VehFade_FadeAlpha(CEntity* entity)
 {
+	if (!MixSets::G_VehFadeHiDetail) return -1; // the render hooks are also installed for AirVehDrawDist alone
 	if (entity->m_nType != ENTITY_TYPE_VEHICLE) return -1;
 	CVehicle* veh = (CVehicle*)entity;
 	switch (veh->m_nVehicleClass)
@@ -1189,10 +1219,23 @@ static void VehFade_RenderTwoPass(CVehicle* veh, int alpha)
 // Replaces the "entity->Render()" calls of CRenderer::RenderOneNonRoad
 static void __fastcall VehFade_RenderEntity(CEntity* entity)
 {
+	// A helicopter or a plane is drawn with ms_bigVehicleLod0Dist set to its own draw distance (AirVehDrawDist), see above
+	float* bigVehicleLod0Dist = (float*)0xC88038;
+	float savedBigVehicleLod0Dist = 0.0f;
+	bool air = false;
+	if (MixSets::G_AirVehDrawDist > 0.0f && entity->m_nType == ENTITY_TYPE_VEHICLE && VehFade_IsAirClass(((CVehicle*)entity)->m_nVehicleClass))
+	{
+		savedBigVehicleLod0Dist = *bigVehicleLod0Dist;
+		*bigVehicleLod0Dist = AirVehLod1Dist();
+		air = true;
+	}
+
 	const int alpha = VehFade_FadeAlpha(entity);
 	if (alpha < 0) VehFade_CallRender(entity);
 	else if (alpha > 0) VehFade_RenderTwoPass((CVehicle*)entity, alpha);
 	// alpha 0: nothing to draw (VehicleUpdateClumpAlpha_Smooth also takes such a vehicle out of the render lists)
+
+	if (air) *bigVehicleLod0Dist = savedBigVehicleLod0Dist;
 }
 
 // Replaces the CVehicle::RenderDriverAndPassengers call of CRenderer::RenderOneNonRoad: a fading vehicle draws its occupants inside its two passes
@@ -1241,6 +1284,46 @@ void MixSets::InstallVehFadeHiDetail()
 		if (*(uint8_t*)address == 0xE8 && (address + 5 + *(int32_t*)(address + 1)) == 0x70BDA0)
 			patch::RedirectCall(address, (void*)&VehFade_StoreShadowForVehicle);
 	}
+}
+
+// Replacement for CVisibilityPlugins::VehicleVisibilityCB (0x7336F0), the callback of the clump of every vehicle but trains and the fake planes: the
+// vehicle is not drawn beyond ms_vehicleLod1Dist, and inside it only when its bounding sphere is in the view frustum. Same thing, except that helicopters
+// and planes (told apart by the vehicle type of the model info the frame of the clump points to) use AirVehDrawDist.
+static int __cdecl VehicleVisibilityCB_AirDist(RpClump* clump)
+{
+	RwFrame* frame = RpClumpGetFrame(clump);
+	const RwMatrix* matrix = RwFrameGetLTM(frame);
+	const RwV3d* camera = *(const RwV3d**)0xC88050; // CVisibilityPlugins::ms_pCameraPosn
+	const float dx = matrix->pos.x - camera->x, dy = matrix->pos.y - camera->y, dz = matrix->pos.z - camera->z;
+	const float distSq = dx * dx + dy * dy + dz * dz;
+
+	float limit = *(float*)0xC8803C; // ms_vehicleLod1Dist
+	if (MixSets::G_AirVehDrawDist > 0.0f)
+	{
+		const int pluginOffset = *(int*)0x8D6090; // CVisibilityPlugins::ms_framePluginOffset: the frame holds the CClumpModelInfo of the vehicle
+		if (pluginOffset > 0)
+		{
+			const uint8_t* modelInfo = *(const uint8_t**)((uint8_t*)frame + pluginOffset);
+			if (modelInfo && VehFade_IsAirClass((eVehicleType)(*(const int*)(modelInfo + 0x3C)))) // CVehicleModelInfo::m_nVehicleType
+				limit = AirVehLod1Dist();
+		}
+	}
+	if (!(distSq > limit)) return ((int(__cdecl*)(RpClump*))0x732A40)(clump); // CVisibilityPlugins::FrustumSphereCB
+	return 0;
+}
+
+void MixSets::InstallAirVehDrawDist()
+{
+	// The hook stays in the game for good (it does what the original does while AirVehDrawDist is 0). Also runs again when the ini is reloaded.
+	static bool installed = false;
+	if (installed) return;
+
+	// the start of VehicleVisibilityCB (push esi / mov esi,[esp+8] / mov eax,[esi+4]) and its compare with ms_vehicleLod1Dist (fcomp [0xC8803C])
+	static const uint8_t start[8] = { 0x56, 0x8B, 0x74, 0x24, 0x08, 0x8B, 0x46, 0x04 };
+	static const uint8_t compare[6] = { 0xD8, 0x1D, 0x3C, 0x80, 0xC8, 0x00 };
+	if (memcmp((const void*)0x7336F0, start, sizeof start) != 0 || memcmp((const void*)0x73372B, compare, sizeof compare) != 0) return;
+	installed = true;
+	patch::RedirectJump(0x7336F0, (void*)&VehicleVisibilityCB_AirDist);
 }
 
 // True when the vehicle can't be seen from the camera right now: outside the view frustum, or every one of a few rays from the camera to the
@@ -1325,7 +1408,8 @@ static void VehFade_UpdateCulling(CVehicle* veh, int alpha)
 //  - steps the alpha by elapsed time (CTimer::ms_fTimeStep, 1/50 s units) so the fade lasts VehFadeTime seconds at any frame rate
 //    (fade out takes twice as long, same ratio as the original);
 //  - optionally (VehFadeDist > 0) caps the alpha near the distance where the game stops drawing vehicles
-//    (CVisibilityPlugins::ms_vehicleLod1Dist, a hard cut otherwise) so vehicles fade out/in over the last VehFadeDist metres;
+//    (CVisibilityPlugins::ms_vehicleLod1Dist, or AirVehDrawDist's for helicopters and planes, a hard cut otherwise) so vehicles fade out/in over the
+//    last VehFadeDist metres before their own cutoff;
 //  - optionally skips the fade-in where it can't be (or shouldn't be) noticed: closer than VehFadeSkipNear metres to the camera, or (VehFadeSkipHidden)
 //    while the vehicle is out of view or hidden behind buildings/objects, so it is already solid when it comes into view;
 //  - takes a vehicle that is completely faded out out of the render lists (VehFade_UpdateCulling), so it costs nothing until it fades in.
@@ -1376,7 +1460,7 @@ void __fastcall VehicleUpdateClumpAlpha_Smooth(CVehicle* _this, int)
 	float cull = 0.0f, band = 0.0f;
 	if (distanceChecks && MixSets::G_VehFadeDist > 0.0f)
 	{
-		const float cullSq = CVisibilityPlugins::ms_vehicleLod1Dist; // squared distance beyond which vehicles are not drawn
+		const float cullSq = VehFade_CullDistSq(_this); // squared distance beyond which this vehicle is not drawn
 		if (cullSq > 1.0f)
 		{
 			cull = sqrtf(cullSq);

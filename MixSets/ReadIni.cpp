@@ -1302,6 +1302,7 @@ void MixSets::ReadIni()
 		WriteMemory<uint16_t>(0x006F8C41, 0xE990, true); // jmp near
 	}
 
+	G_FixMouseSensibility = false;
 	if (ReadIniBool(ini, &lg, "Gameplay", "FixMouseSensibility")) {
 		if (ReadMemory<uint32_t>(0x005BC7B8, true) != 0x84) {
 			WriteMemory<float*>(0x0050FB06, &_flt_2_4, true);
@@ -1337,6 +1338,11 @@ void MixSets::ReadIni()
 			}
 			hor *= (0.0015f / 0.0025f);
 			CCamera::m_fMouseAccelVertical = hor;
+			G_FixMouseSensibility = true; // from now on the vertical value follows the horizontal one, see processScriptsEvent
+			G_FixMouseSensibilityPatched = true;
+		}
+		else if (G_FixMouseSensibilityPatched) {
+			G_FixMouseSensibility = true; // the ini was read again (reload): the patches above are ours, from the first time
 		}
 		else {
 			lg << "Warning: FixMouseSensibility ignored. Biaxial Mouse Sensitivity Option mod is already installed.\n";
@@ -1602,6 +1608,14 @@ void MixSets::ReadIni()
 			WriteMemory<float*>(0x73293E + 2, &G_VehDrawDist, true);
 		}
 
+		// AirVehDrawDist: VehDrawDist (same unit) for helicopters and planes alone; the other vehicles keep VehDrawDist. VehFadeDist follows it.
+		G_AirVehDrawDist = 0.0f;
+		if ((!inSAMP || (inSAMP && dtSAMP)) && ReadIniFloat(ini, &lg, "Densities", "AirVehDrawDist", &f) && f > 0.0f) {
+			G_AirVehDrawDist = f;
+			InstallAirVehDrawDist();
+			InstallVehFadeHiDetail(); // keeps the helicopter rotors and the planes detailed up to that distance (the render hook also used by the fade)
+		}
+
 		if (ReadIniFloat(ini, &lg, "Densities", "CullDistNormalComps", &f)) {
 			G_CullDistNormalComps = f;
 			WriteMemory<float*>(0x7328CA + 2, &G_CullDistNormalComps, true);
@@ -1716,7 +1730,8 @@ void MixSets::ReadIni()
 
 			// Vehicle fade (spawn pop-in). Replaces CVehicle::UpdateClumpAlpha in the three places the game calls it (automobiles, bikes, boats).
 			// VehFadeTime: seconds a newly spawned vehicle takes to fade in (the game's own fade is per frame: 0.53 s at 30 FPS, 0.27 s at 60 FPS).
-			// VehFadeDist: metres before the vehicle draw distance over which vehicles fade out/in instead of being cut instantly.
+			// VehFadeDist: metres before the vehicle draw distance over which vehicles fade out/in instead of being cut instantly. It is measured back from the
+			// real cutoff (VehDrawDist and the in-game draw distance included; AirVehDrawDist for helicopters and planes): 40 = they start to fade 40 m before they would vanish.
 			// VehFadeSkipNear: vehicles closer than this many metres to the camera appear at once, without the fade-in (0 = always fade).
 			// VehFadeSkipHidden: (0|1) vehicles that spawn (or are) out of view or hidden behind buildings/objects skip the fade-in, so they are solid when seen.
 			{
@@ -1742,7 +1757,8 @@ void MixSets::ReadIni()
 					patch::RedirectCall(0x6B92F5, VehicleUpdateClumpAlpha_Smooth); // CBike::ProcessControl
 					patch::RedirectCall(0x6F185D, VehicleUpdateClumpAlpha_Smooth); // CBoat::ProcessControl
 				}
-				if (hasFadeTime || hasFadeDist || hasSkipNear || hasSkipHidden || hasSpawnFade) {
+				G_VehFadeHiDetail = hasFadeTime || hasFadeDist || hasSkipNear || hasSkipHidden || hasSpawnFade;
+				if (G_VehFadeHiDetail) {
 					InstallVehFadeHiDetail();
 				}
 			}
